@@ -318,6 +318,7 @@ export abstract class Protocol<ContextT extends BaseContext> {
     private _progressHandlers: Map<number, ProgressCallback> = new Map();
     private _timeoutInfo: Map<number, TimeoutInfo> = new Map();
     private _pendingDebouncedNotifications = new Set<string>();
+    private _connectionErrorHandlers = new Set<(error: SdkError) => void>();
 
     private _taskManager: TaskManager;
 
@@ -367,6 +368,40 @@ export abstract class Protocol<ContextT extends BaseContext> {
             // Automatic pong by default.
             _request => ({}) as Result
         );
+    }
+
+    /**
+     * Registers a handler for connection-level errors.
+     * This is invoked when the connection is closed unexpectedly (e.g., the child server
+     * process exits, or the transport is disconnected). The error is emitted asynchronously
+     * so that callers have an opportunity to attach a `.catch()` handler to the `connect()`
+     * promise before the error is raised as an unhandled rejection.
+     *
+     * @param handler - Callback invoked with the connection error
+     * @returns A function that removes the registered handler
+     */
+    protected onConnectionError(handler: (error: SdkError) => void): () => void {
+        this._connectionErrorHandlers.add(handler);
+        return () => {
+            this._connectionErrorHandlers.delete(handler);
+        };
+    }
+
+    /**
+     * Emits a connection-level error to registered handlers asynchronously.
+     * This is called by {@linkcode _onclose} to notify callers of unexpected disconnections.
+     */
+    private _emitConnectionError(error: SdkError): void {
+        // Emit asynchronously so callers can attach .catch() to connect() before rejection fires.
+        setImmediate(() => {
+            for (const handler of this._connectionErrorHandlers) {
+                try {
+                    handler(error);
+                } catch {
+                    // Ignore handler errors
+                }
+            }
+        });
     }
 
     /**
@@ -532,6 +567,10 @@ export abstract class Protocol<ContextT extends BaseContext> {
                 controller.abort(error);
             }
         }
+
+        // Emit connection error asynchronously so callers can attach .catch() before
+        // the rejection is raised as an unhandled promise rejection in Node.js.
+        this._emitConnectionError(error);
     }
 
     private _onerror(error: Error): void {
